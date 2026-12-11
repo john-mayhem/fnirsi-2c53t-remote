@@ -3,10 +3,12 @@
 The voltages come from the link's status stream: stock's own measurement words (decoded by
 fnlink.decode_scope_measurements, checked against the unit's screen by the patch's author).
 Frequency, period, duty and width come from the record's raw samples instead (raw_timing):
-on 2026-12-11 an ESP32 playing known signals showed stock's own frequency wrong on sines and
-triangles at fast time bases (a 10 kHz sine read 38.7 kHz, a 2 kHz triangle 2.56 kHz) while
-the raw samples gave 10000.0 and 2002 Hz. With fewer than two whole periods in the record the
-box falls back to stock's value, shown grey.
+on 2026-12-11 an ESP32's DAC (a staircase of 8-bit steps, no filter) played known signals, and
+stock's own frequency was wrong on its sines and triangles at fast time bases (a 10 kHz sine
+read 39 kHz, a 2 kHz triangle 2.6 kHz) while the raw samples gave 10002.6 and 1999.8 Hz. On
+the scope's own smooth generator, stock's frequency was right from 1 to 50 kHz: what fools it
+is a stepped signal, which the raw count's hysteresis ignores. With fewer than two whole
+periods in the record the box falls back to stock's value, shown grey.
 """
 
 from __future__ import annotations
