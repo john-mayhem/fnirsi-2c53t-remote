@@ -18,8 +18,13 @@ SECTIONS
         KEEP(*(.text.lang))
         KEEP(*(.text.menu))
         KEEP(*(.text.langmenu))
-        *(.text*)
+        *(EXCLUDE_FILE(*gen.S.o *boot.S.o) .text*)
         *(.rodata*)
+        . = ALIGN(4);
+        /* the optional fixes of stock's bugs last, so that the code before them is where
+         * an image without them has it */
+        KEEP(*(.text.gen))
+        KEEP(*(.text.boot))
         . = ALIGN(4);
     } > CAVE
 

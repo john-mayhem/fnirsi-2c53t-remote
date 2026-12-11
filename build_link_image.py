@@ -62,6 +62,44 @@ CONTROL_PATCHES = (
     # call deeper than a key does; the unit has used 456 of the 512 bytes by hand alone.
     (0x0802CCF2, bytes.fromhex("8022"), bytes.fromhex("c022"), "key task stack: movs r2, #0x80 -> #0xC0 words"),
 )
+# Three fixes of stock's own bugs, ported from upstream stock-link (Gonzalo Mejias, 2026-12-02
+# to 12-11, https://github.com/Metalaria/fnirsi-2c53t-link); gen.S and boot.S are his files.
+#
+# --generator-1hz: stock's routine that programs TMR7 for the generator's frequency (0x08029D40)
+# stores the period register and takes one off the divider here; at 1 Hz the divider (119999)
+# does not fit the register's 16 bits and the generator plays 2.2 Hz (seen on this unit too,
+# 2026-12-12, by an ESP32 sampling the output). str r0, [r4, #0x2c]; vadd.f32 s0, s0, s2 ->
+# resumes at vcvt.u32.f32 s0, s0.
+GEN1HZ_HOOK = (0x08029DB6, bytes.fromhex("e06230ee010a"), "link_stub_gen1hz", 0x08029DBC)
+GEN1HZ_FACTS = (
+    (0x08029D9C, bytes.fromhex("b5f57a6f"), "generator timer: 200 x hertz against 4000"),
+    (0x08029DA6, bytes.fromhex("80ee080abfee001a4ff0010038bf1320"), "generator timer: the division, -1.0, period 1 or 19"),
+    (0x08029DBC, bytes.fromhex("bceec00a84ed0a0a"), "generator timer: the divider converted and stored after the hook"),
+)
+# --generator-off-at-start: stock's start-up restores the generator's output byte from the saved
+# settings (strb.w r2, [sl, #0xe58] at 0x0802CE2C), so a unit switched off with the output on
+# starts with a signal on its clips. The stub stores 0 there instead; the page is not written.
+GENOFF_HOOK = (0x0802CE2C, bytes.fromhex("8af8582e"), "link_stub_gen_off", 0x0802CE30)
+GENOFF_FACTS = (
+    (0x0802CE1C, bytes.fromhex("0fcb"), "start-up: four words of the settings page"),
+    (0x0802CE26, bytes.fromhex("100a110c170e"), "start-up: the generator's word taken apart"),
+    (0x0802CE30, bytes.fromhex("8af8590e"), "start-up: the waveform's byte stored after the hook"),
+)
+# --meter-stack: stock creates the meter chip's task, dvom_RX, with 128 words of stack, and with
+# PRM's reference on in DC volts it goes under them into the next task's control block. 192
+# words; the 256 bytes come out of the 968 at the end of the heap that stock never allocates
+# (with --controls as well, 456 stay free: this unit's heap has 712 free with patch 7 and its
+# lowest since power-on was the same, 2026-12-12, after a night of mode switches).
+METER_STACK_PATCH = (0x0802CD6C, bytes.fromhex("8022"), bytes.fromhex("c022"),
+                     "dvom_RX stack: movs r2, #0x80 -> #0xC0 words")
+METER_STACK_FACTS = (
+    (0x0802CD5C, bytes.fromhex("4df6c120"), "movw r0, #0xdac1: the task created here is dvom_RX"),
+    (0x0802CD64, bytes.fromhex("c0f60300"), "movt r0, #0x803"),
+    (0x0802CD6C, bytes.fromhex("80220323"), "movs r2, #0x80; movs r3, #3: 128 words, priority 3"),
+    (0x0802CD72, bytes.fromhex("15f095fc"), "bl 0x080426a0: the call that creates a task"),
+    (0x0802CD76, bytes.fromhex("3068"), "after it the function goes on to send and take: no task is created after dvom_RX"),
+)
+
 CONTROL_FACTS = (
     (0x0804000A, bytes.fromhex("42f67056"), "key task: movw r6, #0x2D70 (key queue handle)"),
     (0x0804001C, bytes.fromhex("c2f20006"), "key task: movt r6, #0x2000"),
@@ -535,7 +573,7 @@ def dec_bw(src: int, code: bytes, link: bool = False) -> int:
 
 # --- the stock image ------------------------------------------------------------------------
 
-def validate_stock(stock: bytes, hooks, calls=(), menu=(), langmenu=False, texts=False, patches=()) -> None:
+def validate_stock(stock: bytes, hooks, calls=(), menu=(), langmenu=False, texts=False, patches=(), extra_facts=()) -> None:
     got = sha256(stock)
     if got != STOCK_SHA256:
         raise BuildError("stock image sha256 is %s, not V1.2.0 (%s): refusing" % (got, STOCK_SHA256))
@@ -570,7 +608,7 @@ def validate_stock(stock: bytes, hooks, calls=(), menu=(), langmenu=False, texts
         off = addr - APP_BASE
         if stock[off:off + len(orig)] != orig:
             raise BuildError("patch %#010x (%s): found %s" % (addr, what, stock[off:off + len(orig)].hex()))
-    for addr, want, what in (STOCK_FACTS + (CONTROL_FACTS if patches else ()) + (LANGUAGE_FACTS if calls else ()) + (MENU_FACTS if menu else ())
+    for addr, want, what in (STOCK_FACTS + tuple(extra_facts) + (LANGUAGE_FACTS if calls else ()) + (MENU_FACTS if menu else ())
                              + (LANGMENU_FACTS if langmenu else ()) + (TEXT_FACTS if texts else ())):
         off = addr - APP_BASE
         if stock[off:off + len(want)] != want:
@@ -597,7 +635,9 @@ def run(cmd: list[str]) -> str:
     return r.stdout
 
 
-def build_cave(tools: dict[str, str], vid: int, pid: int, calls=(), menu=(), langmenu=False, controls=False) -> tuple[bytes, dict[str, int]]:
+def build_cave(tools: dict[str, str], vid: int, pid: int, calls=(), menu=(), langmenu=False, controls=False,
+               stubs=()) -> tuple[bytes, dict[str, int]]:
+    """stubs: (source file, symbol it must define) of the optional fixes linked in."""
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)
         defs = ["-DLINK_USB_VID=%#x" % vid, "-DLINK_USB_PID=%#x" % pid]
@@ -612,6 +652,9 @@ def build_cave(tools: dict[str, str], vid: int, pid: int, calls=(), menu=(), lan
         if controls:                                    # the key task's stub (patch 7)
             run([tools["gcc"], *CFLAGS, "-c", str(HERE / "control.S"), "-o", str(t / "control.o")])
             objects.insert(1, str(t / "control.o"))
+        for src, _ in stubs:                            # the optional fixes of stock's bugs
+            run([tools["gcc"], *CFLAGS, "-c", str(HERE / src), "-o", str(t / (src + ".o"))])
+            objects.append(str(t / (src + ".o")))
         if calls:                                       # the language stub is only linked in on request
             run([tools["gcc"], *CFLAGS, "-c", str(HERE / "lang.S"), "-o", str(t / "lang.o")])
             objects.append(str(t / "lang.o"))
@@ -636,6 +679,7 @@ def build_cave(tools: dict[str, str], vid: int, pid: int, calls=(), menu=(), lan
     needed = [h[2] for h in HOOKS] + [c[2] for c in calls] + ["link_tick", "link_fpga_tail"]
     if controls:
         needed += [KEY_HOOK[2], "link_control_key"]
+    needed += [sym for _, sym in stubs]
     if menu:
         needed += [MENU_BUILDER[2], "link_stub_wave_resume"] + sorted({c[2] for c in MENU_CALLS})
         needed += ["link_wave_build", "link_wave_name", "link_wave_icon"]
@@ -799,11 +843,27 @@ def main() -> int:
                     help="patch 7: the CONTROL request, which sets the scope's settings through stock's own key "
                          "handlers (a hook in the key task, its stack 512 -> 768 bytes); the link also stays up "
                          "while a settings panel is open")
+    ap.add_argument("--generator-1hz", action="store_true",
+                    help="fix stock's generator at 1 Hz, which plays 2.2 Hz (upstream's fix)")
+    ap.add_argument("--generator-off-at-start", action="store_true",
+                    help="the generator's output off at every power-on, whatever was saved (upstream's fix)")
+    ap.add_argument("--meter-stack", action="store_true",
+                    help="the meter task's stack 512 -> 768 bytes: stock overruns it with PRM's reference on (upstream's fix)")
     args = ap.parse_args()
     hooks = HOOKS[:1] if args.without_scope_hook else HOOKS
     patches = CONTROL_PATCHES if args.controls else ()
+    facts = CONTROL_FACTS if args.controls else ()
+    stubs = []
     if args.controls:
         hooks = hooks + (KEY_HOOK,)
+    if args.generator_1hz:
+        hooks, facts = hooks + (GEN1HZ_HOOK,), facts + GEN1HZ_FACTS
+        stubs.append(("gen.S", GEN1HZ_HOOK[2]))
+    if args.generator_off_at_start:
+        hooks, facts = hooks + (GENOFF_HOOK,), facts + GENOFF_FACTS
+        stubs.append(("boot.S", GENOFF_HOOK[2]))
+    if args.meter_stack:
+        patches, facts = patches + (METER_STACK_PATCH,), facts + METER_STACK_FACTS
     calls = LANGUAGE_CALLS if args.languages else ()
     langmenu = args.language_menu
     try:
@@ -811,12 +871,12 @@ def main() -> int:
             raise BuildError("--language-menu and --languages are two ways of choosing the language: give one")
         menu = parse_menu(args.menu_wave, args.menu_usb_wave)
         stock = args.stock.read_bytes()
-        validate_stock(stock, hooks, calls, menu, langmenu, bool(args.texts), patches)
+        validate_stock(stock, hooks, calls, menu, langmenu, bool(args.texts), patches, facts)
         texts = parse_texts(args.texts, stock)
         if args.menu_names and not menu:
             raise BuildError("--menu-names without --menu-wave or --menu-usb-wave: there is no entry to name")
         parse_menu_names(args.menu_names, menu, stock)
-        cave, syms = build_cave(find_tools(), args.vid, args.pid, calls, menu, langmenu, args.controls)
+        cave, syms = build_cave(find_tools(), args.vid, args.pid, calls, menu, langmenu, args.controls, stubs)
         cave = place_texts(cave, texts)
         if len(cave) > CAVE_MAX:
             raise BuildError("cave of %d bytes with the texts: the limit is %d" % (len(cave), CAVE_MAX))
