@@ -49,6 +49,11 @@ This builds directly on other people's work:
   [fnirsi-scope](https://github.com/bolknote/fnirsi-scope) (MIT), showed how to drive the scope
   remotely: post a token to the key task's queue and let stock's own key handlers do the
   work. Patch 7 re-implements that mechanism in Metalaria's link.
+- The three fixes of stock bugs (`--generator-1hz`, `--generator-off-at-start`, `--meter-stack`)
+  are Metalaria's, found and verified on his unit; `gen.S` and `boot.S` are his files. On this
+  fork's unit (2026-12-12): 1 Hz measured 1.0 Hz (2.2 Hz before), the output came up off after
+  the flash although it was on before, and the meter task has 768 B of stack with 456 B of heap
+  left.
 - **[OpenScope-2C53T](https://github.com/DavidClawson/OpenScope-2C53T)** (David Clawson): the
   reverse-engineering notes that the link itself was built on.
 - **FNIRSI** made the instrument and its firmware. This project is not affiliated with FNIRSI,
@@ -61,8 +66,12 @@ This builds directly on other people's work:
 2. Build the image with remote control (needs Python 3 and the Arm GNU toolchain,
    `arm-none-eabi-gcc`, on PATH):
    ```
-   python build_link_image.py --stock APP_2C53T_V1.2.0_251015.bin --controls --out APP_2C53T_V1.2.0_link_controls.bin
+   python build_link_image.py --stock APP_2C53T_V1.2.0_251015.bin --controls \
+       --generator-1hz --generator-off-at-start --meter-stack --out APP_2C53T_V1.2.0_link_controls.bin
    ```
+   The last three are fixes of stock's own bugs, ported from upstream (see Credits): the
+   generator at 1 Hz plays 2.2 Hz, its output comes back on at power-on, and the meter task
+   overruns its stack with PRM's reference on. Each is optional.
 3. **Read [Safety](#safety) first.** Flash through the factory IAP drive:
    1. Unplug USB and power the scope off.
    2. Hold MENU, then press and hold Power until `Firmware upgrade` shows, and release.
