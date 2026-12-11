@@ -1,11 +1,17 @@
 """Step 3: the side panel. The unit's own measurements per channel in large type, and the generator.
 
-The numbers come from the link's status stream: stock's own measurement words (decoded by
-fnlink.decode_scope_measurements, checked against the unit's screen by the patch's author), so
-they are exactly what the unit would show with PRM on, all of them at once.
+The voltages come from the link's status stream: stock's own measurement words (decoded by
+fnlink.decode_scope_measurements, checked against the unit's screen by the patch's author).
+Frequency, period, duty and width come from the record's raw samples instead (raw_timing):
+on 2026-12-11 an ESP32 playing known signals showed stock's own frequency wrong on sines and
+triangles at fast time bases (a 10 kHz sine read 38.7 kHz, a 2 kHz triangle 2.56 kHz) while
+the raw samples gave 10000.0 and 2002 Hz. With fewer than two whole periods in the record the
+box falls back to stock's value, shown grey.
 """
 
 from __future__ import annotations
+
+import time
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
@@ -13,6 +19,53 @@ from PySide6.QtWidgets import QFrame, QGridLayout, QLabel, QVBoxLayout, QWidget
 
 import scopeview as sv
 from link_worker import fnlink
+
+RAW_KEYS = ("frequency_hz", "period_s", "duty_positive_percent", "width_positive_s")
+RAW_FRESH_S = 1.5          # a raw result older than this (no records: STOP, slow time base) is dropped
+
+
+def raw_timing(sample_period: float, data: bytes):
+    """Frequency, period, duty and width of a record (1024 samples after a filler byte) from its
+    crossings of the middle level: armed below mid - hysteresis, counted above mid + hysteresis,
+    and each crossing placed between the two samples around mid by linear interpolation.
+    None without two whole periods."""
+    s = data[1:]
+    lo, hi = min(s), max(s)
+    if hi - lo < 8:
+        return None
+    mid, hyst = (hi + lo) / 2.0, max(2.0, (hi - lo) / 8.0)
+
+    def crossing(i: int, rising: bool) -> float:
+        j = i
+        while j > 0 and ((s[j - 1] >= mid) if rising else (s[j - 1] <= mid)):
+            j -= 1
+        if j == 0:
+            return float(i)
+        a, b = s[j - 1], s[j]
+        return j - 1 + (mid - a) / (b - a) if b != a else float(j)
+
+    rises, falls, state = [], [], None
+    for i, v in enumerate(s):
+        if v <= mid - hyst:
+            if state == "high":
+                falls.append(crossing(i, False))
+            state = "low"
+        elif v >= mid + hyst:
+            if state == "low":
+                rises.append(crossing(i, True))
+            state = "high"
+    if len(rises) < 3:
+        return None
+    period = (rises[-1] - rises[0]) / (len(rises) - 1) * sample_period
+    highs = []
+    for r, r_next in zip(rises, rises[1:]):
+        f = [x for x in falls if r < x < r_next]
+        if f:
+            highs.append(f[0] - r)
+    width = sum(highs) / len(highs) * sample_period if highs else 0.0
+    return {"frequency_hz": 1.0 / period, "period_s": period,
+            "duty_positive_percent": width / period * 100.0 if highs else 0.0, "width_positive_s": width}
+
 
 # (key in decode_scope_measurements, label, unit, big?)
 ROWS = (("frequency_hz", "Freq", "Hz", True),
@@ -62,12 +115,23 @@ class ChannelBox(QFrame):
             v.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             lay.addWidget(l, row, 0, Qt.AlignLeft | Qt.AlignVCenter)
             lay.addWidget(v, row, 1)
-            self.values[key] = (v, unit)
+            self.values[key] = (v, unit, colour if big else "#e6e6e6")
             row += 1
+        self.raw, self.raw_at = None, 0.0
+
+    def show_raw(self, timing) -> None:
+        self.raw, self.raw_at = timing, time.monotonic()
 
     def show_measurements(self, m: dict) -> None:
-        for key, (label, unit) in self.values.items():
-            label.setText(_fmt(key, unit, m))
+        raw = self.raw if self.raw and time.monotonic() - self.raw_at < RAW_FRESH_S else None
+        for key, (label, unit, colour) in self.values.items():
+            from_raw = raw is not None and key in RAW_KEYS
+            label.setText(_fmt(key, unit, raw if from_raw else m))
+            grey = key in RAW_KEYS and not from_raw
+            label.setStyleSheet("color:%s; border:none;" % ("#707070" if grey else colour))
+            label.setToolTip("" if key not in RAW_KEYS else
+                             "from the record's raw samples" if from_raw else
+                             "the scope's own value (fewer than two periods in the record)")
 
 
 class SidePanel(QWidget):
@@ -87,6 +151,12 @@ class SidePanel(QWidget):
         self.gen.setStyleSheet("color:#b0b0b0; background:#101010; padding:10px; border-left:4px solid #888;")
         lay.addWidget(self.gen)
         lay.addStretch(1)
+
+    def on_record(self, rec) -> None:
+        """Timing from the raw samples of each record as it arrives."""
+        s = fnlink.scope_settings(rec["state"])
+        if s is not None and rec["channel"] in (0, 1):
+            self.boxes[rec["channel"]].show_raw(raw_timing(s["sample_period"], rec["data"]))
 
     def on_status(self, st) -> None:
         kind, data = st["kind"], st["data"]

@@ -193,6 +193,7 @@ class Viewer(QMainWindow):
             return
         self.latest[ch] = rec
         self.last_seen[ch] = time.monotonic()
+        self.panel.on_record(rec)
         s = fnlink.scope_settings(rec["state"])
         if s is None:
             return
