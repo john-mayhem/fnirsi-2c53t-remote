@@ -1731,7 +1731,7 @@ def main(argv=None, transport=None) -> int:
     p.add_argument("image", type=Path)
     p.set_defaults(fn=cmd_verify)
     p = sub.add_parser("control", help="patch 7: show the scope's settings, or set one: "
-                       + ", ".join("%s (%s)" % (k, v[1]) for k, v in CONTROL_OPS.items()))
+                       + ", ".join("%s (%s)" % (k, v[1].replace("%", "%%")) for k, v in CONTROL_OPS.items()))
     p.add_argument("setting", nargs="?")
     p.add_argument("value", nargs="?", type=int)
     p.set_defaults(fn=cmd_control)
