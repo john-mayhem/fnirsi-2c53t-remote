@@ -21,6 +21,21 @@ routines, within stock's own limits. Nothing is written to flash: the scope save
 settings at power-off, as it always does. All of this runs on one retail unit (V1.2.0) and is
 tested in an emulator on a RAM dump of that unit (`test/test_control_emu.py`).
 
+## Which stock-link this is based on
+
+This fork branches from stock-link as of **2026-11-30** (`f43f4bc`, patch 6). Since then
+Metalaria has continued on his own, including his **own remote control**, "key orders"
+(his patches 7 to 9), which works by feeding keys into stock's key scan. The two are
+separate and unrelated:
+
+- **The patch numbers clash.** This fork's image reports **patch 7** with feature bit `0x08`
+  (`CONTROL` request `0x05`). Upstream's patch 7 is something else (the link kept on the
+  mode-select screen, and `FREQ`). Use this repository's `fnlink.py` and viewer with this
+  repository's image, and upstream's tools with upstream's images.
+- For the latest link, with everything Metalaria has added since (key orders, the generator
+  at 1 Hz, component and transistor identification, and much more), use
+  [upstream](https://github.com/Metalaria/fnirsi-2c53t-link).
+
 ## Credits, and many thanks
 
 This builds directly on other people's work:
