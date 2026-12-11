@@ -273,6 +273,8 @@ def main() -> int:
     vid, pid = (int(x, 16) for x in manifest["usb_vid_pid"].split(":"))
     has_scope = "0x0803e49a" in manifest["hooks"]
     has_languages = "0x0800beca" in manifest.get("calls", [])
+    has_controls = "0x08040058" in manifest["hooks"]           # patch 7
+    PATCH = 7 if has_controls else 6
     menu = manifest.get("menu", [])
     # The waveform under which WAVE stores into the playing table: any, unless the image has a
     # "USB" entry in the menu, in which case only that one (patch 6).
@@ -345,7 +347,7 @@ def main() -> int:
     # INFO
     rs = request(e, 0x01, seq=0x5A)
     check("INFO: header", rs[0] == 0x81 and rs[1] == 0x5A and rs[2] == 0 and rs[3] == 44, rs[:8].hex())
-    check("INFO: tag 2C53LINK, proto 1, patch 6", rs[8:16] == b"2C53LINK" and rs[16] == 1 and rs[17] == 6)
+    check("INFO: tag 2C53LINK, proto 1, patch %d" % PATCH, rs[8:16] == b"2C53LINK" and rs[16] == 1 and rs[17] == PATCH)
     check("INFO: reports system mode, not subscribed", rs[18] == 2 and rs[19] == 0)
     check("INFO: reports tick count", struct.unpack_from("<I", rs, 20)[0] == e.r32(X_TICK_COUNT))
 
@@ -563,8 +565,9 @@ def main() -> int:
                 out.append(rs)
         return out
 
-    check("INFO: 44 bytes, feature bits 0 and 1 say the status stream and WAVE exist, bit 2 only with a menu",
-          (lambda r: r[3] == 44 and r[44] == (7 if menu else 3) and r[45] == len(menu) and r[16] == 1 and r[17] == 6)(request(e, 1, 0x60)))
+    check("INFO: 44 bytes, feature bits 0 and 1 say the status stream and WAVE exist, bit 2 only with a menu, bit 3 only with controls",
+          (lambda r: r[3] == 44 and r[44] == (7 if menu else 3) | (8 if has_controls else 0) and r[45] == len(menu)
+           and r[16] == 1 and r[17] == PATCH)(request(e, 1, 0x60)))
     check("status: nothing is sent before the host subscribes", status_events(350) == [])
     rs = request(e, 0x03, 0x61, STREAM_STATUS)
     check("STREAM: subscribe to the status blocks", rs[2] == 0 and rs[8] == STREAM_STATUS)
@@ -758,7 +761,7 @@ def main() -> int:
     check("...and answers", request(e, 0x01, 0x31)[18] == 2)
 
     # other modes (settings and unknown ones): hands off
-    for mode in (0, 4, 5, 6, 8, 9, 0xFF):
+    for mode in (0, 4, 5, 6, 8, 0xFF) + (() if has_controls else (9,)):
         e.w8(SYSTEM_MODE, 2)
         stock_disconnect(e)
         e.tick(SETTLE + 5)

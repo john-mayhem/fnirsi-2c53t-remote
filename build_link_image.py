@@ -52,6 +52,39 @@ HOOKS = (
     (0x0803E49A, bytes.fromhex("40f61040"), "link_stub_fpga", 0x0803E49E),
 )
 
+# Only with --controls (patch 7): the key task, right after a key was received. A byte >= 0x80
+# is the link's token; anything else replays ldrb.w r0, [r7, #0xe10]; and.w r1, r0, #0xfe and
+# resumes at cmp r1, #2.
+KEY_HOOK = (0x08040058, bytes.fromhex("97f8100e00f0fe01"), "link_stub_key", 0x08040060)
+# (address, stock bytes, new bytes, what): plain replacements, only with --controls
+CONTROL_PATCHES = (
+    # xTaskCreate(key task, "key", 0x80 words, ...): the remote path runs stock's handlers one
+    # call deeper than a key does; the unit has used 456 of the 512 bytes by hand alone.
+    (0x0802CCF2, bytes.fromhex("8022"), bytes.fromhex("c022"), "key task stack: movs r2, #0x80 -> #0xC0 words"),
+)
+CONTROL_FACTS = (
+    (0x0804000A, bytes.fromhex("42f67056"), "key task: movw r6, #0x2D70 (key queue handle)"),
+    (0x0804001C, bytes.fromhex("c2f20006"), "key task: movt r6, #0x2000"),
+    (0x08040020, bytes.fromhex("0df10704"), "key task: add.w r4, sp, #7 (the received key)"),
+    (0x08040038, bytes.fromhex("97f8620f002818bfc9f80000a7f86c5f"),
+     "key task: backlight level to [r9], idle count cleared (a token resumes here)"),
+    (0x08040016, bytes.fromhex("45f23449"), "key task: movw r9, #0x5434"),
+    (0x0804002C, bytes.fromhex("c4f20109"), "key task: movt r9, #0x4001 (r9 = 0x40015434 for the task's life)"),
+    (0x08040060, bytes.fromhex("0229"), "key task: cmp r1, #2 after the hook"),
+    (0x08041F08, bytes.fromhex("80b590b0"), "xQueueGenericSendFromISR prologue"),
+    (0x0800BD60, bytes.fromhex("2de9f04186b0"), "OK key handler prologue"),
+    (0x0800A148, bytes.fromhex("f0b581b02ded"), "up key handler prologue"),
+    (0x0800A900, bytes.fromhex("f0b581b02ded"), "down key handler prologue"),
+    (0x0800B1F8, bytes.fromhex("f0b585b040f2"), "right key handler prologue"),
+    (0x0800B7CC, bytes.fromhex("f0b585b040f2"), "left key handler prologue"),
+    (0x08012908, bytes.fromhex("b0b582b040f2"), "redraw scheduler prologue"),
+    (0x08046570, bytes.fromhex("49a10008"), "key table entry 11 -> 0x0800A149 (up)"),
+    (0x08046574, bytes.fromhex("01a90008"), "key table entry 12 -> 0x0800A901 (down)"),
+    (0x08046578, bytes.fromhex("f9b10008"), "key table entry 13 -> 0x0800B1F9"),
+    (0x0804657C, bytes.fromhex("cdb70008"), "key table entry 14 -> 0x0800B7CD"),
+    (0x08046580, bytes.fromhex("61bd0008"), "key table entry 15 -> 0x0800BD61 (OK)"),
+)
+
 # (address, original bytes it replaces, stub symbol). The original instruction is replaced by
 # `bl <stub>`, which returns to the instruction after it. Only with --languages.
 LANGUAGE_CALLS = (
@@ -502,7 +535,7 @@ def dec_bw(src: int, code: bytes, link: bool = False) -> int:
 
 # --- the stock image ------------------------------------------------------------------------
 
-def validate_stock(stock: bytes, hooks, calls=(), menu=(), langmenu=False, texts=False) -> None:
+def validate_stock(stock: bytes, hooks, calls=(), menu=(), langmenu=False, texts=False, patches=()) -> None:
     got = sha256(stock)
     if got != STOCK_SHA256:
         raise BuildError("stock image sha256 is %s, not V1.2.0 (%s): refusing" % (got, STOCK_SHA256))
@@ -533,7 +566,11 @@ def validate_stock(stock: bytes, hooks, calls=(), menu=(), langmenu=False, texts
         if stock[addr - APP_BASE] != value:
             raise BuildError("%#010x (%s): found %#x, expected %#x" % (addr, what, stock[addr - APP_BASE], value))
         check_language_names(stock)
-    for addr, want, what in (STOCK_FACTS + (LANGUAGE_FACTS if calls else ()) + (MENU_FACTS if menu else ())
+    for addr, orig, _, what in patches:
+        off = addr - APP_BASE
+        if stock[off:off + len(orig)] != orig:
+            raise BuildError("patch %#010x (%s): found %s" % (addr, what, stock[off:off + len(orig)].hex()))
+    for addr, want, what in (STOCK_FACTS + (CONTROL_FACTS if patches else ()) + (LANGUAGE_FACTS if calls else ()) + (MENU_FACTS if menu else ())
                              + (LANGMENU_FACTS if langmenu else ()) + (TEXT_FACTS if texts else ())):
         off = addr - APP_BASE
         if stock[off:off + len(want)] != want:
@@ -560,16 +597,21 @@ def run(cmd: list[str]) -> str:
     return r.stdout
 
 
-def build_cave(tools: dict[str, str], vid: int, pid: int, calls=(), menu=(), langmenu=False) -> tuple[bytes, dict[str, int]]:
+def build_cave(tools: dict[str, str], vid: int, pid: int, calls=(), menu=(), langmenu=False, controls=False) -> tuple[bytes, dict[str, int]]:
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)
         defs = ["-DLINK_USB_VID=%#x" % vid, "-DLINK_USB_PID=%#x" % pid]
         if menu:
             (t / "menu_waves.h").write_text(menu_header(menu))
             defs += ["-DLINK_MENU", "-I", str(t)]
+        if controls:
+            defs += ["-DLINK_CONTROL"]
         run([tools["gcc"], *CFLAGS, *defs, "-c", str(HERE / "link.c"), "-o", str(t / "link.o")])
         run([tools["gcc"], *CFLAGS, "-c", str(HERE / "stubs.S"), "-o", str(t / "stubs.o")])
         objects = [str(t / "stubs.o"), str(t / "link.o")]
+        if controls:                                    # the key task's stub (patch 7)
+            run([tools["gcc"], *CFLAGS, "-c", str(HERE / "control.S"), "-o", str(t / "control.o")])
+            objects.insert(1, str(t / "control.o"))
         if calls:                                       # the language stub is only linked in on request
             run([tools["gcc"], *CFLAGS, "-c", str(HERE / "lang.S"), "-o", str(t / "lang.o")])
             objects.append(str(t / "lang.o"))
@@ -592,6 +634,8 @@ def build_cave(tools: dict[str, str], vid: int, pid: int, calls=(), menu=(), lan
     if not cave or len(cave) > CAVE_MAX:
         raise BuildError("cave is %d bytes, limit %d" % (len(cave), CAVE_MAX))
     needed = [h[2] for h in HOOKS] + [c[2] for c in calls] + ["link_tick", "link_fpga_tail"]
+    if controls:
+        needed += [KEY_HOOK[2], "link_control_key"]
     if menu:
         needed += [MENU_BUILDER[2], "link_stub_wave_resume"] + sorted({c[2] for c in MENU_CALLS})
         needed += ["link_wave_build", "link_wave_name", "link_wave_icon"]
@@ -616,8 +660,13 @@ def build_cave(tools: dict[str, str], vid: int, pid: int, calls=(), menu=(), lan
 
 # --- assembling and self-checking the image -------------------------------------------------
 
-def assemble(stock: bytes, cave: bytes, syms: dict[str, int], hooks, calls=(), menu=(), langmenu=False, texts=()) -> bytes:
+def assemble(stock: bytes, cave: bytes, syms: dict[str, int], hooks, calls=(), menu=(), langmenu=False, texts=(),
+             patches=()) -> bytes:
     img = bytearray(stock)
+    for addr, orig, new, _ in patches:
+        if len(new) != len(orig):
+            raise BuildError("patch %#010x changes the length" % addr)
+        img[addr - APP_BASE:addr - APP_BASE + len(new)] = new
     for addr, orig, stub, _ in hooks:
         off = addr - APP_BASE
         patch = enc_bw(addr, syms[stub]) + NOP * ((len(orig) - 4) // 2)
@@ -647,7 +696,8 @@ def assemble(stock: bytes, cave: bytes, syms: dict[str, int], hooks, calls=(), m
     return bytes(img)
 
 
-def self_check(stock: bytes, image: bytes, cave: bytes, syms: dict[str, int], hooks, calls=(), menu=(), langmenu=False, texts=()) -> list[int]:
+def self_check(stock: bytes, image: bytes, cave: bytes, syms: dict[str, int], hooks, calls=(), menu=(), langmenu=False, texts=(),
+               patches=()) -> list[int]:
     if image[CAVE_ADDR - APP_BASE:] != cave:
         raise BuildError("cave bytes are not where they should be")
     if set(image[len(stock):CAVE_ADDR - APP_BASE]) - {0xFF}:
@@ -655,6 +705,10 @@ def self_check(stock: bytes, image: bytes, cave: bytes, syms: dict[str, int], ho
     diff = [APP_BASE + i for i in range(len(stock)) if stock[i] != image[i]]
     allowed = {addr + i for addr, orig, _, _ in hooks for i in range(len(orig))}
     allowed |= {addr + i for addr, orig, _ in calls for i in range(len(orig))}
+    for addr, orig, new, what in patches:
+        if image[addr - APP_BASE:addr - APP_BASE + len(new)] != new:
+            raise BuildError("patch %#010x (%s) is not in the image" % (addr, what))
+        allowed |= {addr + i for i in range(len(orig))}
     if menu:
         allowed |= {addr + i for addr, orig, _ in (MENU_BUILDER,) + MENU_CALLS for i in range(len(orig))}
         allowed |= {addr for addr, _, _ in MENU_IMMEDIATES}
@@ -741,8 +795,15 @@ def main() -> int:
     ap.add_argument("--menu-usb-wave", metavar="LABEL[@ICON]",
                     help="add a last entry that plays the waveform most recently sent with `fnlink.py wave` "
                          "(kept until power-off; stock's sine until one is sent)")
+    ap.add_argument("--controls", action="store_true",
+                    help="patch 7: the CONTROL request, which sets the scope's settings through stock's own key "
+                         "handlers (a hook in the key task, its stack 512 -> 768 bytes); the link also stays up "
+                         "while a settings panel is open")
     args = ap.parse_args()
     hooks = HOOKS[:1] if args.without_scope_hook else HOOKS
+    patches = CONTROL_PATCHES if args.controls else ()
+    if args.controls:
+        hooks = hooks + (KEY_HOOK,)
     calls = LANGUAGE_CALLS if args.languages else ()
     langmenu = args.language_menu
     try:
@@ -750,17 +811,17 @@ def main() -> int:
             raise BuildError("--language-menu and --languages are two ways of choosing the language: give one")
         menu = parse_menu(args.menu_wave, args.menu_usb_wave)
         stock = args.stock.read_bytes()
-        validate_stock(stock, hooks, calls, menu, langmenu, bool(args.texts))
+        validate_stock(stock, hooks, calls, menu, langmenu, bool(args.texts), patches)
         texts = parse_texts(args.texts, stock)
         if args.menu_names and not menu:
             raise BuildError("--menu-names without --menu-wave or --menu-usb-wave: there is no entry to name")
         parse_menu_names(args.menu_names, menu, stock)
-        cave, syms = build_cave(find_tools(), args.vid, args.pid, calls, menu, langmenu)
+        cave, syms = build_cave(find_tools(), args.vid, args.pid, calls, menu, langmenu, args.controls)
         cave = place_texts(cave, texts)
         if len(cave) > CAVE_MAX:
             raise BuildError("cave of %d bytes with the texts: the limit is %d" % (len(cave), CAVE_MAX))
-        image = assemble(stock, cave, syms, hooks, calls, menu, langmenu, texts)
-        diff = self_check(stock, image, cave, syms, hooks, calls, menu, langmenu, texts)
+        image = assemble(stock, cave, syms, hooks, calls, menu, langmenu, texts, patches)
+        diff = self_check(stock, image, cave, syms, hooks, calls, menu, langmenu, texts, patches)
     except (BuildError, OSError) as e:
         print("error: %s" % e, file=sys.stderr)
         return 1
@@ -774,6 +835,7 @@ def main() -> int:
         "cave_sha256": sha256(cave),
         "hooks": ["%#010x" % h[0] for h in hooks],
         "calls": ["%#010x" % c[0] for c in calls],
+        "patches": [{"addr": "%#010x" % p[0], "was": p[1].hex(), "now": p[2].hex(), "what": p[3]} for p in patches],
         "menu": [dict({"index": e["index"], "label": e["label"], "icon": e["icon"], "source": e["source"]},
                       **({"names": e["names"]} if e.get("names") else {})) for e in menu],
         "menu_sites": (["%#010x" % MENU_BUILDER[0]] + ["%#010x" % c[0] for c in MENU_CALLS]

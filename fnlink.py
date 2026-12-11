@@ -35,16 +35,41 @@ VID, PID = 0x1209, 0x0001
 REPORT_LEN = 64
 PAYLOAD_MAX = 56
 CMD_INFO, CMD_READ, CMD_STREAM, CMD_WAVE = 0x01, 0x02, 0x03, 0x04
+CMD_CONTROL = 0x05                       # patch 7: set one scope setting through stock's key handlers
 EVT_METER, EVT_SCOPE_HEADER, EVT_SCOPE_DATA, EVT_STATUS = 0x90, 0xA0, 0xA1, 0xB0
 EVENTS = (EVT_METER, EVT_SCOPE_HEADER, EVT_SCOPE_DATA, EVT_STATUS)
 STREAM_METER, STREAM_SCOPE, STREAM_STATUS = 0x01, 0x02, 0x04
 FEATURE_STATUS = 0x01                   # INFO feature bit: the link has the status stream (patch 3)
 FEATURE_WAVE = 0x02                     # INFO feature bit: the link can store the generator's table (patch 4)
 FEATURE_MENU = 0x04                     # INFO feature bit: entries were added to the generator's menu (patch 5)
+FEATURE_CONTROL = 0x08                  # INFO feature bit: the CONTROL request (patch 7)
 STOCK_WAVEFORMS = 13                    # entries 0..12 of the generator's list are stock's
 # Sub-kinds of a status event: which block of stock's SRAM it carries.
 STATUS_GENERATOR, STATUS_SCOPE_CH1, STATUS_SCOPE_CH2, STATUS_METER = 1, 2, 3, 4
-STATUS = {0: "ok", 1: "unknown command", 2: "address range not readable", 3: "bad length"}
+STATUS = {0: "ok", 1: "unknown command", 2: "address range not readable", 3: "bad length",
+          4: "busy: the last control is not done"}
+
+# CONTROL (patch 7): name -> (op, what the argument is). The firmware checks every range.
+CONTROL_OPS = {
+    "run": (1, "1 run, 0 stop"),
+    "timebase": (2, "index 0..28 (10 ns .. 20 s per division)"),
+    "vdiv1": (3, "CH1 range index 0..9 (10 mV .. 10 V per division, x1 probe)"),
+    "vdiv2": (4, "CH2 range index 0..9"),
+    "pos1": (5, "CH1 position -100..100 (25 per division)"),
+    "pos2": (6, "CH2 position -100..100"),
+    "coupling1": (7, "CH1 0 AC, 1 DC"),
+    "coupling2": (8, "CH2 0 AC, 1 DC"),
+    "probe1": (9, "CH1 0 x1, 1 x10"),
+    "probe2": (10, "CH2 0 x1, 1 x10"),
+    "channels": (11, "1 CH1, 2 CH2, 3 both"),
+    "trigmode": (12, "0 normal, 1 auto, 2 single"),
+    "trigsource": (13, "0 CH1, 1 CH2 (must be on)"),
+    "trigedge": (14, "0 rising, 1 falling"),
+    "triglevel": (15, "-100..100 (25 per division)"),
+}
+CONTROL_ERRORS = {0: "ok", 1: "argument out of range", 2: "not on the scope screen (close the open panel)",
+                  3: "the instrument is busy (it would ignore a key now)", 4: "the key task did not take it",
+                  5: "stock did not reach that value"}
 
 # The signal generator's table (code: stock plays these 100 samples through a circular DMA into the
 # DAC and rewrites them at power-on and when the waveform, the duty or the amplitude is changed, not
@@ -58,7 +83,7 @@ WAVE_AMPLITUDE_MAX = 30                 # tenths of a volt: stock's menu stops a
 APP_BASE = 0x08007000
 CAL_ADDR, CAL_LEN = 0x08006000, 0x1000
 SCOPE_RECORD_LEN = 1024
-MODES = {1: "multimeter", 2: "oscilloscope", 3: "signal generator", 7: "USB Sharing"}
+MODES = {1: "multimeter", 2: "oscilloscope", 3: "signal generator", 7: "USB Sharing", 9: "a settings panel"}
 
 # Command word stock last sent to the meter chip (docs/board_revisions.md in OpenScope).
 METER_FUNCTIONS = {
@@ -585,6 +610,28 @@ class Link:
         d["menu_count"], d["menu_usb_index"] = (p[37], p[38]) if len(p) >= 44 else (0, 0)
         d["menu_names_addr"] = struct.unpack_from("<I", p, 40)[0] if len(p) >= 44 else 0
         return d
+
+    def control_status(self) -> dict:
+        """The last CONTROL command's state and stock's state bytes 0x00..0x2F (patch 7)."""
+        p = self._request(CMD_CONTROL, 0, 0)
+        return {"id": p[0], "stage": p[1], "done": p[2], "error": p[3], "mode": p[4], "state": bytes(p[8:56])}
+
+    def control(self, op: int, arg: int, timeout_s: float = 10.0) -> dict:
+        """Run one CONTROL command and wait until the instrument has done it. Returns
+        control_status() afterwards; raises LinkError if it failed or did not finish."""
+        p = self._request(CMD_CONTROL, op, arg & 0xFFFFFFFF)
+        cid = p[0]
+        deadline = time.monotonic() + timeout_s
+        while True:
+            st = self.control_status()
+            if st["stage"] == 0 and st["done"] == cid:
+                break
+            if time.monotonic() > deadline:
+                raise LinkError("control %d not finished after %.0f s" % (op, timeout_s))
+            time.sleep(0.01)
+        if st["error"]:
+            raise LinkError("control refused: %s" % CONTROL_ERRORS.get(st["error"], st["error"]))
+        return st
 
     def menu_names(self, info: dict) -> dict:
         """{index: label} of the entries the image added to the generator's menu, read from the image."""
@@ -1539,6 +1586,50 @@ def cmd_scope(link: Link, args) -> int:
     return 0 if count else 1
 
 
+def describe_scope_state(state: bytes) -> str:
+    """One line per channel and one for the time base and trigger, from state bytes 0x00..0x2F."""
+    full = bytes(state[:48]) + bytes(56 - len(state[:48]))
+    t = seconds_per_div(full[45])
+    lines = []
+    for ch in (0, 1):
+        v = volts_per_div(full[2 + ch])
+        probe = 10 if full[6 + ch] == 1 else 1
+        pos = full[4 + ch] - 256 if full[4 + ch] > 127 else full[4 + ch]
+        lines.append("CH%d  %-3s  %s/div  x%d  %s  position %+d" % (
+            ch + 1, "on" if full[20] & (1 << ch) else "off", _eng(v * probe, "V") if v else "?", probe,
+            {0: "AC", 1: "DC"}.get(full[ch], "?"), pos))
+    level = int.from_bytes(full[28:30], "little", signed=True)
+    lines.append("time %s/div   %s   trigger %s %s %s, level %+d" % (
+        _eng(t, "s") if t else "?", "RUN" if full[46] else "STOP",
+        {0: "Normal", 1: "Auto", 2: "Single"}.get(full[23], "?"), {0: "CH1", 1: "CH2"}.get(full[22], "?"),
+        {0: "rising", 1: "falling"}.get(full[24], "?"), level))
+    return "\n".join(lines)
+
+
+def cmd_control(link: Link, args) -> int:
+    info = link.info()
+    if not info["features"] & FEATURE_CONTROL:
+        print("error: this image has no CONTROL request (patch %d); flash patch 7" % info["patch"], file=sys.stderr)
+        return 2
+    if args.setting is None:
+        st = link.control_status()
+    else:
+        name = args.setting.lower()
+        if name not in CONTROL_OPS:
+            print("error: unknown setting %r; one of: %s" % (args.setting, ", ".join(CONTROL_OPS)), file=sys.stderr)
+            return 2
+        if args.value is None:
+            print("%s: %s" % (name, CONTROL_OPS[name][1]))
+            return 2
+        t0 = time.monotonic()
+        st = link.control(CONTROL_OPS[name][0], args.value)
+        print("done in %.0f ms" % ((time.monotonic() - t0) * 1000))
+    print(describe_scope_state(st["state"]))
+    if st["mode"] != 2:
+        print("(the instrument is not on the scope screen: mode %d)" % st["mode"])
+    return 0
+
+
 def main(argv=None, transport=None) -> int:
     ap = argparse.ArgumentParser(description="FNIRSI 2C53T stock-link host tool.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1609,6 +1700,11 @@ def main(argv=None, transport=None) -> int:
     p = sub.add_parser("verify", help="compare the MCU flash with an image file")
     p.add_argument("image", type=Path)
     p.set_defaults(fn=cmd_verify)
+    p = sub.add_parser("control", help="patch 7: show the scope's settings, or set one: "
+                       + ", ".join("%s (%s)" % (k, v[1]) for k, v in CONTROL_OPS.items()))
+    p.add_argument("setting", nargs="?")
+    p.add_argument("value", nargs="?", type=int)
+    p.set_defaults(fn=cmd_control)
     for name, fn, text in (("meter", cmd_meter, "print multimeter frames as they arrive"),
                            ("scope", cmd_scope, "save oscilloscope records as they arrive")):
         p = sub.add_parser(name, help=text)

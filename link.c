@@ -157,7 +157,11 @@ typedef void (*ept_send_fn)(void *udev, uint32_t ept_addr, const uint8_t *buf, u
 #define LINK_RAM_LIMIT       0x20037FE0u                   /* factory IAP keeps a magic here   */
 #define LINK_MAGIC           0x4B4E4C33u                   /* "3LNK"                           */
 #define LINK_PROTO_VERSION   1u                            /* v1 requests and events unchanged */
+#ifdef LINK_CONTROL
+#define LINK_PATCH_VERSION   7u
+#else
 #define LINK_PATCH_VERSION   6u
+#endif
 #ifdef LINK_MENU
 #include "menu_waves.h"                                    /* written by build_link_image.py   */
 #define LINK_FEATURES        0x07u                         /* ... bit 2 = entries added to the
@@ -167,6 +171,14 @@ typedef void (*ept_send_fn)(void *udev, uint32_t ept_addr, const uint8_t *buf, u
                                                               bit 1 = the WAVE request         */
 #define MENU_EXTRA           0u
 #define MENU_USB_INDEX       0u
+#endif
+#ifdef LINK_CONTROL
+#undef LINK_FEATURES
+#ifdef LINK_MENU
+#define LINK_FEATURES        0x0Fu                         /* ... bit 3 = the CONTROL request  */
+#else
+#define LINK_FEATURES        0x0Bu
+#endif
 #endif
 #define USER_WAVE_VALID      0xA5u
 #define LINK_BOOT_HOLDOFF    3000u                         /* ticks after boot: hands off      */
@@ -181,6 +193,7 @@ typedef void (*ept_send_fn)(void *udev, uint32_t ept_addr, const uint8_t *buf, u
 #define CMD_READ             0x02u
 #define CMD_STREAM           0x03u
 #define CMD_WAVE             0x04u
+#define CMD_CONTROL          0x05u
 #define WAVE_MAX_SAMPLES     (PAYLOAD_MAX / 2u)            /* 28 samples of 16 bits a request  */
 #define EVT_METER            0x90u
 #define EVT_SCOPE_HEADER     0xA0u
@@ -190,6 +203,7 @@ typedef void (*ept_send_fn)(void *udev, uint32_t ept_addr, const uint8_t *buf, u
 #define ST_BAD_CMD           1u
 #define ST_BAD_RANGE         2u
 #define ST_BAD_LEN           3u
+#define ST_BUSY              4u                            /* CONTROL: the last one is not done */
 
 #define STREAM_METER         0x01u
 #define STREAM_SCOPE         0x02u
@@ -273,6 +287,19 @@ typedef struct {
     uint8_t  user_next;
     volatile uint8_t user_valid;
     uint16_t user_rsvd;
+#ifdef LINK_CONTROL
+    /* CONTROL (patch 7): one command at a time. The USB interrupt fills op/arg and moves the
+     * stage IDLE -> POST; link_tick() posts the token and moves it to QUEUED; the key task
+     * moves it QUEUED -> RUNNING -> IDLE. Each stage is written last, by one context only. */
+    volatile uint8_t ctl_stage;
+    volatile uint8_t ctl_id;    /* 1..127, of the command last accepted */
+    volatile uint8_t ctl_done;  /* id of the command last finished */
+    volatile uint8_t ctl_error; /* CTL_E_* of that one */
+    volatile uint8_t ctl_op;
+    uint8_t  ctl_rsvd[3];
+    volatile int32_t ctl_arg;
+    volatile uint32_t ctl_at;   /* tick the token went into the key queue */
+#endif
 } link_state_t;
 
 _Static_assert(sizeof(link_state_t) % 4u == 0u, "state is cleared word by word");
@@ -483,6 +510,310 @@ static uint32_t wave_amplitude(void) {
     return ampl > GENERATOR_AMPL_MAX ? GENERATOR_AMPL_MAX : ampl;
 }
 
+/* ---- remote control (patch 7, only in an image built with --controls) -------------------- */
+
+#ifdef LINK_CONTROL
+/* The host asks for one setting; the instrument's own key task makes it, by calling the same
+ * stock routines its keys call, so every side effect (FPGA commands, relays, offsets, redraw)
+ * is stock's own. The mechanism follows bolknote/fnirsi-scope r6j (MIT): a token >= 0x80 in
+ * stock's key queue, caught by a hook at the key task's 0x08040058 before stock looks it up.
+ *
+ *   USB interrupt  CONTROL op, arg   -> mailbox, stage POST (nothing of stock's is touched)
+ *   SysTick        link_tick()       -> token 0x80|id into the key queue, stage QUEUED
+ *   key task       link_control_key() -> runs the op, stock's redraw, stage IDLE
+ *
+ * Settings are not saved by this: stock writes its settings page only when it powers off
+ * (0x080293BC), as it does after keys pressed by hand. */
+
+#define GS                   ((volatile uint8_t *)STATE_BASE)
+#define KEY_QUEUE            (*(volatile uint32_t *)0x20002D70u)  /* stock's key queue handle */
+#define SCB_ICSR             (*(volatile uint32_t *)0xE000ED04u)
+#define ICSR_PENDSVSET       0x10000000u
+typedef uint32_t (*queue_send_isr_fn)(uint32_t queue, const void *item, uint32_t *woken);
+typedef void (*stock_fn)(void);
+#define stock_queue_send_isr ((queue_send_isr_fn)0x08041F09u)  /* xQueueGenericSendFromISR */
+#define stock_key_ok         ((stock_fn)0x0800BD61u)       /* key table entry 15 */
+#define stock_key_up         ((stock_fn)0x0800A149u)       /* entry 11 */
+#define stock_key_down       ((stock_fn)0x0800A901u)       /* entry 12 */
+#define stock_key_right      ((stock_fn)0x0800B1F9u)       /* entry 13 */
+#define stock_key_left       ((stock_fn)0x0800B7CDu)       /* entry 14 */
+#define stock_redraw         ((stock_fn)0x08012909u)       /* what a key does after its work */
+
+/* stock state, offsets into STATE_BASE */
+#define GS_COUPLING          0x00u                         /* + channel: 0 AC, 1 DC */
+#define GS_VDIV              0x02u                         /* + channel: range index */
+#define GS_POSITION          0x04u                         /* + channel: int8 */
+#define GS_PROBE             0x06u                         /* + channel: 0 x1, 1 x10 */
+#define GS_CHANNELS          0x14u                         /* bit 0 CH1, bit 1 CH2 */
+#define GS_TRIG_SOURCE       0x16u
+#define GS_TRIG_MODE         0x17u                         /* 0 normal, 1 auto, 2 single */
+#define GS_TRIG_EDGE         0x18u
+#define GS_TRIG_LEVEL        0x1Cu                         /* int16 */
+#define GS_TIMEBASE          0x2Du
+#define GS_RUN               0x2Eu
+#define GS_ARROWS            0x354u                        /* what the arrow keys move */
+#define GS_ARROWS_2          0x355u
+#define GS_MODE              0xF68u                        /* SYSTEM_MODE and the panel cursor */
+#define MODE_PANEL           9u                            /* a settings panel is open */
+
+#define CTL_IDLE             0u
+#define CTL_POST             1u
+#define CTL_QUEUED           2u
+#define CTL_RUNNING          3u
+#define CTL_EXPIRE_TICKS     2000u                         /* token not taken by then: dropped */
+#define CTL_STEPS_MAX        400u
+
+#define CTL_RUN_STOP         1u                            /* arg 1 run, 0 stop */
+#define CTL_TIMEBASE         2u                            /* index 0..28: 10 ns .. 20 s, stock's whole range */
+#define CTL_VDIV1            3u                            /* range index 0..9 */
+#define CTL_VDIV2            4u
+#define CTL_POS1             5u                            /* -100..100 */
+#define CTL_POS2             6u
+#define CTL_COUPLING1        7u                            /* 0 AC, 1 DC */
+#define CTL_COUPLING2        8u
+#define CTL_PROBE1           9u                            /* 0 x1, 1 x10 */
+#define CTL_PROBE2           10u
+#define CTL_CHANNELS         11u                           /* mask 1..3 */
+#define CTL_TRIG_MODE        12u                           /* 0 normal, 1 auto, 2 single */
+#define CTL_TRIG_SOURCE      13u                           /* 0 CH1, 1 CH2 (must be on) */
+#define CTL_TRIG_EDGE        14u                           /* 0 rising, 1 falling */
+#define CTL_TRIG_LEVEL       15u                           /* -100..100 */
+#define CTL_OP_LAST          15u
+
+#define CTL_E_OK             0u
+#define CTL_E_BAD_ARG        1u
+#define CTL_E_NOT_SCOPE      2u                            /* not on the scope screen (a panel open?) */
+#define CTL_E_BUSY           3u                            /* stock would ignore a key right now */
+#define CTL_E_TIMEOUT        4u                            /* the key task did not take the token */
+#define CTL_E_NO_EFFECT      5u                            /* stock did not reach the value */
+
+#define V_U8                 0u
+#define V_S8                 1u
+#define V_S16                2u
+
+static int32_t gs_value(uint32_t off, uint32_t kind) {
+    if (kind == V_S16) {
+        return (int16_t)(GS[off] | (GS[off + 1u] << 8));
+    }
+    if (kind == V_S8) {
+        return (int8_t)GS[off];
+    }
+    return GS[off];
+}
+
+static uint32_t distance(int32_t a, int32_t b) {
+    return a > b ? (uint32_t)(a - b) : (uint32_t)(b - a);
+}
+
+/* Press an arrow key until the value is the target: up/right while below it, down/left while
+ * above. `arrows` is what the arrow keys move (state[0x354]), set for the presses and put
+ * back after. Stops when a press brings it no closer (end of the range, or nothing moved). */
+static uint32_t control_step(uint32_t arrows, uint32_t off, uint32_t kind, int32_t target, uint32_t horizontal) {
+    uint8_t saved = GS[GS_ARROWS];
+    uint32_t n, err = CTL_E_NO_EFFECT;
+    GS[GS_ARROWS] = (uint8_t)arrows;
+    for (n = 0; n < CTL_STEPS_MAX; ++n) {
+        int32_t before = gs_value(off, kind);
+        if (before == target) {
+            err = CTL_E_OK;
+            break;
+        }
+        if (before < target) {
+            (horizontal ? stock_key_right : stock_key_up)();
+        } else {
+            (horizontal ? stock_key_left : stock_key_down)();
+        }
+        if (distance(gs_value(off, kind), target) >= distance(before, target)) {
+            break;
+        }
+    }
+    GS[GS_ARROWS] = saved;
+    return err;
+}
+
+/* OK on one row of a settings panel, as if it were open: stock's panels toggle or cycle the
+ * row's value on OK. The panel itself is never shown; mode and cursor are put back. */
+static void control_menu(uint32_t category, uint32_t row) {
+    uint8_t saved[5];
+    uint32_t i;
+    for (i = 0; i < 4u; ++i) {
+        saved[i] = GS[GS_MODE + i];
+    }
+    saved[4] = GS[GS_ARROWS_2];
+    GS[GS_MODE + 1u] = 1u;
+    GS[GS_MODE + 2u] = (uint8_t)category;
+    GS[GS_MODE + 3u] = (uint8_t)row;
+    GS[GS_MODE] = MODE_PANEL;
+    stock_key_ok();
+    for (i = 0; i < 4u; ++i) {
+        GS[GS_MODE + i] = saved[i];
+    }
+    GS[GS_ARROWS_2] = saved[4];
+}
+
+static uint32_t control_menu_value(uint32_t category, uint32_t row, uint32_t off, int32_t target, uint32_t presses) {
+    uint32_t n;
+    for (n = 0; GS[off] != (uint32_t)target && n < presses; ++n) {
+        control_menu(category, row);
+    }
+    return GS[off] == (uint32_t)target ? CTL_E_OK : CTL_E_NO_EFFECT;
+}
+
+static uint32_t control_run(uint32_t op, int32_t v) {
+    uint32_t ch = (op + 1u) & 1u;                   /* CH1 for the odd ops of a pair, CH2 for the even */
+    uint32_t e10 = GS[0xE10];
+
+    /* The key task's own gates (0x08040058..0x0804008A): when stock would ignore a key. */
+    if (e10 == 1u || e10 == 0xFFu || (GS[0x2F] | GS[0x30] | GS[0x33] | GS[0xF2C]) != 0u) {
+        return CTL_E_BUSY;
+    }
+    if (SYSTEM_MODE != MODE_SCOPE) {
+        return CTL_E_NOT_SCOPE;
+    }
+    switch (op) {
+    case CTL_RUN_STOP:
+        if (v < 0 || v > 1) {
+            return CTL_E_BAD_ARG;
+        }
+        if (GS[GS_RUN] != (uint32_t)v) {
+            stock_key_ok();                         /* OK on the scope screen: run/stop */
+        }
+        return GS[GS_RUN] == (uint32_t)v ? CTL_E_OK : CTL_E_NO_EFFECT;
+    case CTL_TIMEBASE:
+        if (v < 0 || v > 28) {
+            return CTL_E_BAD_ARG;
+        }
+        return control_step(0u, GS_TIMEBASE, V_U8, v, 1u);
+    case CTL_VDIV1:
+    case CTL_VDIV2:
+        if (v < 0 || v > 9) {
+            return CTL_E_BAD_ARG;
+        }
+        return control_step(ch << 7, GS_VDIV + ch, V_U8, v, 0u);
+    case CTL_POS1:
+    case CTL_POS2:
+        if (v < -100 || v > 100) {
+            return CTL_E_BAD_ARG;
+        }
+        return control_step((ch << 7) | 1u, GS_POSITION + ch, V_S8, v, 0u);
+    case CTL_COUPLING1:
+    case CTL_COUPLING2:
+        if (v < 0 || v > 1) {
+            return CTL_E_BAD_ARG;
+        }
+        return control_menu_value(3u + ch, 2u, GS_COUPLING + ch, v, 1u);
+    case CTL_PROBE1:
+    case CTL_PROBE2:
+        if (v < 0 || v > 1) {
+            return CTL_E_BAD_ARG;
+        }
+        return control_menu_value(3u + ch, 1u, GS_PROBE + ch, v, 1u);
+    case CTL_CHANNELS:
+        if (v < 1 || v > 3) {
+            return CTL_E_BAD_ARG;
+        }
+        /* switch on before off, so the mask never passes through "no channel" */
+        for (ch = 0; ch < 2u; ++ch) {
+            if ((v & (1 << ch)) && !(GS[GS_CHANNELS] & (1u << ch))) {
+                control_menu(3u + ch, 0u);
+            }
+        }
+        for (ch = 0; ch < 2u; ++ch) {
+            if (!(v & (1 << ch)) && (GS[GS_CHANNELS] & (1u << ch))) {
+                control_menu(3u + ch, 0u);
+            }
+        }
+        return GS[GS_CHANNELS] == (uint32_t)v ? CTL_E_OK : CTL_E_NO_EFFECT;
+    case CTL_TRIG_MODE:
+        if (v < 0 || v > 2) {
+            return CTL_E_BAD_ARG;
+        }
+        return control_menu_value(5u, 0u, GS_TRIG_MODE, v, 3u);
+    case CTL_TRIG_SOURCE:
+        if (v < 0 || v > 1 || !(GS[GS_CHANNELS] & (1u << v))) {
+            return CTL_E_BAD_ARG;
+        }
+        return control_menu_value(5u, 2u, GS_TRIG_SOURCE, v, 1u);
+    case CTL_TRIG_EDGE:
+        if (v < 0 || v > 1) {
+            return CTL_E_BAD_ARG;
+        }
+        return control_menu_value(5u, 1u, GS_TRIG_EDGE, v, 1u);
+    case CTL_TRIG_LEVEL:
+        if (v < -100 || v > 100) {
+            return CTL_E_BAD_ARG;
+        }
+        return control_step(2u, GS_TRIG_LEVEL, V_S16, v, 0u);
+    default:
+        return CTL_E_BAD_ARG;
+    }
+}
+
+static void control_finish(uint32_t err) {
+    S->ctl_error = (uint8_t)err;
+    S->ctl_done = S->ctl_id;
+    S->ctl_stage = CTL_IDLE;
+}
+
+/* Called by link_stub_key in the key task for every byte >= 0x80 taken from the key queue;
+ * stock's own keys are 1..20 and never reach here. A token that is not the one queued (an
+ * expired one arriving late) is dropped. */
+void link_control_key(uint32_t token) {
+    uint32_t m, err;
+    if (S->magic != LINK_MAGIC) {
+        return;
+    }
+    m = irq_save();
+    if (S->ctl_stage != CTL_QUEUED || token != (0x80u | S->ctl_id)) {
+        irq_restore(m);
+        return;
+    }
+    S->ctl_stage = CTL_RUNNING;
+    irq_restore(m);
+    err = control_run(S->ctl_op, S->ctl_arg);
+    if (err != CTL_E_BUSY && err != CTL_E_NOT_SCOPE) {
+        stock_redraw();
+    }
+    control_finish(err);
+}
+
+/* Every tick (SysTick, before the kernel's own tick work): hand a new command to the key task,
+ * or give up on one it has not taken. */
+static void control_tick(void) {
+    if (S->ctl_stage == CTL_POST) {
+        uint8_t token = (uint8_t)(0x80u | S->ctl_id);
+        uint32_t woken = 0u;
+        if (KEY_QUEUE == 0u) {
+            return;                                 /* not created yet */
+        }
+        if (stock_queue_send_isr(KEY_QUEUE, &token, &woken)) {
+            S->ctl_at = X_TICK_COUNT;
+            S->ctl_stage = CTL_QUEUED;
+            if (woken) {
+                SCB_ICSR = ICSR_PENDSVSET;
+            }
+        }                                           /* queue full: again next tick */
+    } else if (S->ctl_stage == CTL_QUEUED && X_TICK_COUNT - S->ctl_at > CTL_EXPIRE_TICKS) {
+        control_finish(CTL_E_TIMEOUT);
+    }
+}
+
+/* The CONTROL response: the command's state, then stock's state bytes 0x00..0x2F (what the
+ * host checks the result against: the scope may be stopped, with no records flowing). */
+static void control_report(uint8_t *p) {
+    uint32_t i;
+    p[0] = S->ctl_id;
+    p[1] = S->ctl_stage;
+    p[2] = S->ctl_done;
+    p[3] = S->ctl_error;
+    p[4] = SYSTEM_MODE;
+    p[5] = CTL_OP_LAST;
+    for (i = 0; i < 48u; ++i) {
+        p[8u + i] = GS[i];
+    }
+}
+#endif
+
 static void handle_request(uint32_t rx_len) {
     const uint8_t *rq = S->rx;
     uint8_t *rs = S->resp;
@@ -582,6 +913,25 @@ static void handle_request(uint32_t rx_len) {
             rs[9] = GENERATOR_WAVEFORM;             /* the waveform stock will go back to       */
             n = 2u;
         }
+#ifdef LINK_CONTROL
+    } else if (rq[0] == CMD_CONTROL) {
+        /* rq[2] the op (0: only report), the argument a signed word where READ has its address */
+        uint32_t op = rq[2];
+        if (op > CTL_OP_LAST) {
+            status = ST_BAD_RANGE;
+        } else if (op != 0u && S->ctl_stage != CTL_IDLE) {
+            status = ST_BUSY;
+        } else {
+            if (op != 0u) {
+                S->ctl_op = (uint8_t)op;
+                S->ctl_arg = (int32_t)addr;
+                S->ctl_id = (uint8_t)(S->ctl_id >= 127u ? 1u : S->ctl_id + 1u);
+                S->ctl_stage = CTL_POST;
+            }
+            control_report(rs + 8);
+            n = PAYLOAD_MAX;
+        }
+#endif
     } else {
         status = ST_BAD_CMD;
     }
@@ -1011,6 +1361,14 @@ void link_tick(void) {
     uint32_t m;
 
     state_check();
+#ifdef LINK_CONTROL
+    control_tick();
+    if (mode == MODE_PANEL) {
+        /* A settings panel is open (CH1, CH2, TRIGGER, the scope's menu): stock does not use
+         * USB there, so the link stays up instead of dropping for 4-7 s each time. */
+        mode = MODE_SCOPE;
+    }
+#endif
 
     if (mode < 1u || mode > 3u) {
         /* Not measuring: USB belongs to stock. Hand it back within one tick, well before
