@@ -1,3 +1,70 @@
+# FNIRSI 2C53T remote: control and watch the scope from a PC
+
+This is a fork of [Metalaria/fnirsi-2c53t-link](https://github.com/Metalaria/fnirsi-2c53t-link)
+that adds two things to its USB link:
+
+- **Remote control (patch 7, `--controls`).** From the PC you can switch between multimeter,
+  oscilloscope and generator, and set everything the buttons set:
+  - **Scope:** RUN/STOP, time base, V/div, position, coupling, probe, channels, and the trigger's
+    mode, source, edge and level.
+  - **Multimeter:** the function (including Auto), DC/AC or diode/continuity, and HOLD. The
+    meter picks its own range; there is no manual range on the unit either.
+  - **Generator:** output on/off, waveform, frequency (1 Hz to 50 kHz), duty cycle, amplitude
+    (0 to 3.0 V).
+- **A PC viewer** ([`viewer/`](viewer/)) for Windows: a full-screen live trace with the scope's
+  own measurements, big meter digits with a two-minute trend, the generator's settings, and
+  buttons and keys for all of the above.
+
+Remote control presses the stock firmware's own keys inside its key task. To switch modes, it
+calls the same handlers as a long press on a button. Generator values go through stock's own
+routines, within stock's own limits. Nothing is written to flash: the scope saves its
+settings at power-off, as it always does. All of this runs on one retail unit (V1.2.0) and is
+tested in an emulator on a RAM dump of that unit (`test/test_control_emu.py`).
+
+## Credits, and many thanks
+
+This builds directly on other people's work:
+
+- **Gonzalo Mejías ([@Metalaria](https://github.com/Metalaria))** wrote
+  [fnirsi-2c53t-link](https://github.com/Metalaria/fnirsi-2c53t-link), the USB HID link inside
+  the stock firmware that all of this rests on: the builder, the code cave, the protocol, the
+  tests, and the careful notes on stock V1.2.0. Everything below "stock-link v1" is his
+  README.
+- **Evgeny Stepanischev ([@bolknote](https://github.com/bolknote))**, in
+  [fnirsi-scope](https://github.com/bolknote/fnirsi-scope) (MIT), showed how to drive the scope
+  remotely: post a token to the key task's queue and let stock's own key handlers do the
+  work. Patch 7 re-implements that mechanism in Metalaria's link.
+- **[OpenScope-2C53T](https://github.com/DavidClawson/OpenScope-2C53T)** (David Clawson): the
+  reverse-engineering notes that the link itself was built on.
+- **FNIRSI** made the instrument and its firmware. This project is not affiliated with FNIRSI,
+  and it contains no FNIRSI firmware.
+
+## Quick start (Windows)
+
+1. Get the official stock firmware **V1.2.0** for the 2C53T (`APP_2C53T_V1.2.0_251015.bin`).
+   The builder refuses any other image.
+2. Build the image with remote control (needs Python 3 and the Arm GNU toolchain,
+   `arm-none-eabi-gcc`, on PATH):
+   ```
+   python build_link_image.py --stock APP_2C53T_V1.2.0_251015.bin --controls --out APP_2C53T_V1.2.0_link_controls.bin
+   ```
+3. **Read [Safety](#safety) first.** Flash through the factory IAP drive:
+   1. Unplug USB and power the scope off.
+   2. Hold MENU, then press and hold Power until `Firmware upgrade` shows, and release.
+   3. Connect USB.
+   4. Copy the image to the `IAP` drive. The drive disappears and the scope turns off; press
+      Power to start it.
+4. Check it: `python fnlink.py verify APP_2C53T_V1.2.0_link_controls.bin` should say `MATCH`.
+   `python fnlink.py control` shows the settings, and `python fnlink.py control mode 3`
+   switches to the generator.
+5. The viewer: run `viewer\setup.cmd` once, then `viewer\start.cmd`
+   (see [`viewer/README.md`](viewer/README.md)).
+
+Patched images are not distributed and must not be redistributed, because they contain
+FNIRSI's firmware. Everyone builds their own from their own copy.
+
+---
+
 # stock-link v1 — a USB HID link inside FNIRSI 2C53T stock firmware V1.2.0
 
 The 2C53T's stock firmware only talks to a computer in "USB Sharing", where it is a
@@ -488,6 +555,8 @@ at your own risk.
 ## Licence
 
 Copyright (C) 2026 Gonzalo Mejías. GPL-3.0-or-later, see [`LICENSE`](LICENSE).
+The remote control (patch 7) and the viewer are additions under the same licence; the
+mechanism of patch 7 follows bolknote's fnirsi-scope (MIT), re-implemented here.
 
 This project is not affiliated with FNIRSI. The repository contains no FNIRSI firmware:
 the builder needs your own copy of the official image, and patched images must not be

@@ -12,3 +12,6 @@ __pycache__/
 *.pyc
 venv/
 .venv/
+
+# The viewer's environment and logs
+viewer/logs/
