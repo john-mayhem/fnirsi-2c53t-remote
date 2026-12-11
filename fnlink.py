@@ -66,6 +66,15 @@ CONTROL_OPS = {
     "trigsource": (13, "0 CH1, 1 CH2 (must be on)"),
     "trigedge": (14, "0 rising, 1 falling"),
     "triglevel": (15, "-100..100 (25 per division)"),
+    "mode": (16, "1 multimeter, 2 oscilloscope, 3 generator"),
+    "meterfunc": (17, "0 Auto, 1 voltage, 2 continuity/diode, 3 resistance, 4 capacitance, 5 temperature, 6 mA, 7 A"),
+    "metervariant": (18, "1 or 2: DC/AC (voltage, mA, A), diode/continuity"),
+    "hold": (19, "meter HOLD: 0 off, 1 on"),
+    "genout": (20, "generator output: 0 off, 1 on"),
+    "genwave": (21, "waveform 0..12 (0 sine, 1 square, 2 sawtooth/triangle ...)"),
+    "genfreq": (22, "1..50000 Hz"),
+    "genduty": (23, "0..100 %"),
+    "genampl": (24, "0..30 tenths of a volt"),
 }
 CONTROL_ERRORS = {0: "ok", 1: "argument out of range", 2: "not on the scope screen (close the open panel)",
                   3: "the instrument is busy (it would ignore a key now)", 4: "the key task did not take it",
@@ -611,10 +620,18 @@ class Link:
         d["menu_names_addr"] = struct.unpack_from("<I", p, 40)[0] if len(p) >= 44 else 0
         return d
 
-    def control_status(self) -> dict:
-        """The last CONTROL command's state and stock's state bytes 0x00..0x2F (patch 7)."""
-        p = self._request(CMD_CONTROL, 0, 0)
-        return {"id": p[0], "stage": p[1], "done": p[2], "error": p[3], "mode": p[4], "state": bytes(p[8:56])}
+    def control_status(self, page: int = 0) -> dict:
+        """The last CONTROL command's state, with stock's scope state bytes 0x00..0x2F (page 0)
+        or the generator's ten setting bytes and the meter's entry, variant, HOLD, function
+        (page 1, ops 16..24)."""
+        p = self._request(CMD_CONTROL, 0, page)
+        d = {"id": p[0], "stage": p[1], "done": p[2], "error": p[3], "mode": p[4], "last_op": p[5]}
+        if page == 0:
+            d["state"] = bytes(p[8:56])
+        else:
+            d["generator"] = bytes(p[8:18])
+            d["meter_entry"], d["meter_variant"], d["meter_hold"], d["meter_function"] = p[18], p[19], p[20], p[21]
+        return d
 
     def control(self, op: int, arg: int, timeout_s: float = 10.0) -> dict:
         """Run one CONTROL command and wait until the instrument has done it. Returns
@@ -623,7 +640,7 @@ class Link:
         cid = p[0]
         deadline = time.monotonic() + timeout_s
         while True:
-            st = self.control_status()
+            st = self.control_status(1 if op >= 16 else 0)
             if st["stage"] == 0 and st["done"] == cid:
                 break
             if time.monotonic() > deadline:
@@ -1613,6 +1630,7 @@ def cmd_control(link: Link, args) -> int:
         return 2
     if args.setting is None:
         st = link.control_status()
+        other = link.control_status(1)
     else:
         name = args.setting.lower()
         if name not in CONTROL_OPS:
@@ -1624,7 +1642,19 @@ def cmd_control(link: Link, args) -> int:
         t0 = time.monotonic()
         st = link.control(CONTROL_OPS[name][0], args.value)
         print("done in %.0f ms" % ((time.monotonic() - t0) * 1000))
+        other = link.control_status(1)
+        st = link.control_status()
+    print("mode         %d (%s)" % (st["mode"], MODES.get(st["mode"], "?")))
     print(describe_scope_state(st["state"]))
+    if other["last_op"] < 16:                       # an image of patch 7 without ops 16..24
+        return 0
+    g = decode_generator(other["generator"])
+    print("generator    output %s, %s, %s, duty %d %%, %.1f V" % (
+        "on" if other["generator"][0] else "off", g["waveform"] or "?", _eng(g["frequency_hz"], "Hz"),
+        g["duty_percent"], g["amplitude_v"]))
+    print("multimeter   %s, variant %d, HOLD %s, measuring %s" % (
+        METER_MENU.get(other["meter_entry"], "?"), other["meter_variant"], "on" if other["meter_hold"] else "off",
+        METER_MEASURING.get(other["meter_function"], "?")))
     if st["mode"] != 2:
         print("(the instrument is not on the scope screen: mode %d)" % st["mode"])
     return 0

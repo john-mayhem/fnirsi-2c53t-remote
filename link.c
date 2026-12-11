@@ -538,6 +538,13 @@ typedef void (*stock_fn)(void);
 #define stock_key_right      ((stock_fn)0x0800B1F9u)       /* entry 13 */
 #define stock_key_left       ((stock_fn)0x0800B7CDu)       /* entry 14 */
 #define stock_redraw         ((stock_fn)0x08012909u)       /* what a key does after its work */
+#define stock_key_auto       ((stock_fn)0x0800CB51u)       /* entry 2 (unused here) */
+#define stock_key_move       ((stock_fn)0x0800D121u)       /* entry 4: the meter's DC/AC, diode/continuity */
+#define stock_to_meter       ((stock_fn)0x0800E2F5u)       /* entry 17, a long press: to the multimeter */
+#define stock_to_scope       ((stock_fn)0x0800E3E5u)       /* entry 18, a long press: to the oscilloscope */
+#define stock_to_generator   ((stock_fn)0x0800E4F5u)       /* entry 19, a long press: to the generator */
+#define stock_gen_timer      ((stock_fn)0x08029D41u)       /* programs the generator's timer: on/off, frequency */
+#define stock_gen_table      ((stock_fn)0x08029E15u)       /* rebuilds the generator's table: shape, duty, amplitude */
 
 /* stock state, offsets into STATE_BASE */
 #define GS_COUPLING          0x00u                         /* + channel: 0 AC, 1 DC */
@@ -555,6 +562,16 @@ typedef void (*stock_fn)(void);
 #define GS_ARROWS_2          0x355u
 #define GS_MODE              0xF68u                        /* SYSTEM_MODE and the panel cursor */
 #define MODE_PANEL           9u                            /* a settings panel is open */
+/* the multimeter, from 0x20001020 (stock_v120_notes.md, formats.md) */
+#define METER_ENTRY          (*(volatile uint8_t *)0x20001025u)   /* function menu entry 0..7 */
+#define METER_VARIANT        (*(volatile uint8_t *)0x2000102Eu)   /* 1 or 2 inside entries 1, 2, 6, 7 */
+#define METER_HOLD           (*(volatile uint8_t *)0x20001034u)
+#define METER_BUSY           (*(volatile uint8_t *)0x20001055u)   /* high nibble 0xB: keys ignored */
+/* the generator, from 0x20000F50 */
+#define GEN_OUTPUT           (*(volatile uint8_t *)0x20000F50u)
+#define GEN_FREQUENCY        (*(volatile uint32_t *)0x20000F54u)  /* Hz, 1..50000 (stock's own limits) */
+#define GEN_DUTY             (*(volatile uint8_t *)0x20000F58u)   /* %, 0..100 */
+#define GEN_LIST_ROW         (*(volatile uint8_t *)0x20001062u)   /* generator screen: first row of the list */
 
 #define CTL_IDLE             0u
 #define CTL_POST             1u
@@ -578,11 +595,20 @@ typedef void (*stock_fn)(void);
 #define CTL_TRIG_SOURCE      13u                           /* 0 CH1, 1 CH2 (must be on) */
 #define CTL_TRIG_EDGE        14u                           /* 0 rising, 1 falling */
 #define CTL_TRIG_LEVEL       15u                           /* -100..100 */
-#define CTL_OP_LAST          15u
+#define CTL_MODE             16u                           /* 1 multimeter, 2 oscilloscope, 3 generator */
+#define CTL_METER_FUNCTION   17u                           /* menu entry 0..7 */
+#define CTL_METER_VARIANT    18u                           /* 1 or 2 (DC/AC, diode/continuity), entries 1 2 6 7 */
+#define CTL_METER_HOLD       19u                           /* 0 off, 1 on */
+#define CTL_GEN_OUTPUT       20u                           /* 0 off, 1 on */
+#define CTL_GEN_WAVEFORM     21u                           /* 0..12 */
+#define CTL_GEN_FREQUENCY    22u                           /* 1..50000 Hz */
+#define CTL_GEN_DUTY         23u                           /* 0..100 % */
+#define CTL_GEN_AMPLITUDE    24u                           /* 0..30 tenths of a volt */
+#define CTL_OP_LAST          24u
 
 #define CTL_E_OK             0u
 #define CTL_E_BAD_ARG        1u
-#define CTL_E_NOT_SCOPE      2u                            /* not on the scope screen (a panel open?) */
+#define CTL_E_NOT_SCOPE      2u                            /* not in a mode where the op applies (a panel open?) */
 #define CTL_E_BUSY           3u                            /* stock would ignore a key right now */
 #define CTL_E_TIMEOUT        4u                            /* the key task did not take the token */
 #define CTL_E_NO_EFFECT      5u                            /* stock did not reach the value */
@@ -659,6 +685,122 @@ static uint32_t control_menu_value(uint32_t category, uint32_t row, uint32_t off
     return GS[off] == (uint32_t)target ? CTL_E_OK : CTL_E_NO_EFFECT;
 }
 
+/* Modes, the multimeter and the generator (ops 16..24). The key task's gates were checked. */
+static uint32_t control_run_other(uint32_t op, int32_t v) {
+    uint32_t mode = SYSTEM_MODE, n;
+    switch (op) {
+    case CTL_MODE:
+        /* stock's own long-press keys: each tears down the mode it leaves (the meter's tasks
+         * and serial port) and sets up the one it enters */
+        if (v < 1 || v > 3) {
+            return CTL_E_BAD_ARG;
+        }
+        if (mode != 1u && mode != 2u && mode != 3u && mode != MODE_PANEL) {
+            return CTL_E_NOT_SCOPE;
+        }
+        if (mode != (uint32_t)v) {
+            (v == 1 ? stock_to_meter : v == 2 ? stock_to_scope : stock_to_generator)();
+        }
+        return SYSTEM_MODE == (uint32_t)v ? CTL_E_OK : CTL_E_NO_EFFECT;
+    case CTL_METER_FUNCTION:
+        if (v < 0 || v > 7) {
+            return CTL_E_BAD_ARG;
+        }
+        if (mode != MODE_METER) {
+            return CTL_E_NOT_SCOPE;
+        }
+        /* entry 13 is one entry back, 14 one on, both going round: the shorter way */
+        for (n = 0; METER_ENTRY != (uint32_t)v && n < 8u; ++n) {
+            if ((METER_BUSY & 0xF0u) == 0xB0u) {
+                return CTL_E_BUSY;
+            }
+            ((((uint32_t)v - METER_ENTRY) & 7u) <= 4u ? stock_key_left : stock_key_right)();
+        }
+        return METER_ENTRY == (uint32_t)v ? CTL_E_OK : CTL_E_NO_EFFECT;
+    case CTL_METER_VARIANT:
+        if (v < 1 || v > 2) {
+            return CTL_E_BAD_ARG;
+        }
+        if (mode != MODE_METER || !((1u << METER_ENTRY) & 0xC6u)) {
+            return CTL_E_NOT_SCOPE;                 /* only voltage, continuity/diode, mA, A have two */
+        }
+        if ((METER_BUSY & 0xF0u) == 0xB0u) {
+            return CTL_E_BUSY;
+        }
+        if (METER_VARIANT != (uint32_t)v) {
+            stock_key_move();
+        }
+        return METER_VARIANT == (uint32_t)v ? CTL_E_OK : CTL_E_NO_EFFECT;
+    case CTL_METER_HOLD:
+        if (v < 0 || v > 1) {
+            return CTL_E_BAD_ARG;
+        }
+        if (mode != MODE_METER) {
+            return CTL_E_NOT_SCOPE;
+        }
+        if ((METER_BUSY & 0xF0u) == 0xB0u) {
+            return CTL_E_BUSY;
+        }
+        if (METER_HOLD != (uint32_t)v) {
+            stock_key_ok();                         /* OK in the multimeter: HOLD on/off */
+        }
+        return METER_HOLD == (uint32_t)v ? CTL_E_OK : CTL_E_NO_EFFECT;
+    default:
+        break;
+    }
+
+    /* The generator: stock's keys only reach it on its own screen and a digit at a time, so its
+     * settings are written here within stock's own limits, and stock's own routines apply them
+     * (the timer for on/off and frequency, the table for shape, duty and amplitude), as its
+     * key handlers do. It plays in the oscilloscope too, so it can be set from there. */
+    if (mode != MODE_SCOPE && mode != MODE_GENERATOR) {
+        return CTL_E_NOT_SCOPE;
+    }
+    switch (op) {
+    case CTL_GEN_OUTPUT:
+        if (v < 0 || v > 1) {
+            return CTL_E_BAD_ARG;
+        }
+        GEN_OUTPUT = (uint8_t)v;
+        stock_gen_timer();
+        break;
+    case CTL_GEN_WAVEFORM:
+        if (v < 0 || v >= (int32_t)STOCK_WAVEFORMS) {
+            return CTL_E_BAD_ARG;
+        }
+        GENERATOR_WAVEFORM = (uint8_t)v;
+        if (mode == MODE_GENERATOR) {
+            GEN_LIST_ROW = (uint8_t)(v > 7 ? 7 : v);    /* as stock sets it on entering the screen */
+        }
+        stock_gen_table();
+        break;
+    case CTL_GEN_FREQUENCY:
+        if (v < 1 || v > 50000) {
+            return CTL_E_BAD_ARG;
+        }
+        GEN_FREQUENCY = (uint32_t)v;
+        stock_gen_timer();
+        break;
+    case CTL_GEN_DUTY:
+        if (v < 0 || v > 100) {
+            return CTL_E_BAD_ARG;
+        }
+        GEN_DUTY = (uint8_t)v;
+        stock_gen_table();
+        break;
+    case CTL_GEN_AMPLITUDE:
+        if (v < 0 || v > (int32_t)GENERATOR_AMPL_MAX) {
+            return CTL_E_BAD_ARG;
+        }
+        GENERATOR_AMPLITUDE = (uint8_t)v;
+        stock_gen_table();
+        break;
+    default:
+        return CTL_E_BAD_ARG;
+    }
+    return CTL_E_OK;
+}
+
 static uint32_t control_run(uint32_t op, int32_t v) {
     uint32_t ch = (op + 1u) & 1u;                   /* CH1 for the odd ops of a pair, CH2 for the even */
     uint32_t e10 = GS[0xE10];
@@ -666,6 +808,9 @@ static uint32_t control_run(uint32_t op, int32_t v) {
     /* The key task's own gates (0x08040058..0x0804008A): when stock would ignore a key. */
     if (e10 == 1u || e10 == 0xFFu || (GS[0x2F] | GS[0x30] | GS[0x33] | GS[0xF2C]) != 0u) {
         return CTL_E_BUSY;
+    }
+    if (op >= CTL_MODE) {
+        return control_run_other(op, v);
     }
     if (SYSTEM_MODE != MODE_SCOPE) {
         return CTL_E_NOT_SCOPE;
@@ -798,9 +943,11 @@ static void control_tick(void) {
     }
 }
 
-/* The CONTROL response: the command's state, then stock's state bytes 0x00..0x2F (what the
- * host checks the result against: the scope may be stopped, with no records flowing). */
-static void control_report(uint8_t *p) {
+/* The CONTROL response: the command's state, then what the host checks the result against
+ * (the scope may be stopped, with no records flowing). Page 0: stock's scope state bytes
+ * 0x00..0x2F. Page 1: the generator's ten setting bytes (0x20000F50), then the multimeter's
+ * menu entry, variant, HOLD and what it measures. */
+static void control_report(uint8_t *p, uint32_t page) {
     uint32_t i;
     p[0] = S->ctl_id;
     p[1] = S->ctl_stage;
@@ -808,8 +955,19 @@ static void control_report(uint8_t *p) {
     p[3] = S->ctl_error;
     p[4] = SYSTEM_MODE;
     p[5] = CTL_OP_LAST;
-    for (i = 0; i < 48u; ++i) {
-        p[8u + i] = GS[i];
+    p[6] = (uint8_t)page;
+    if (page == 0u) {
+        for (i = 0; i < 48u; ++i) {
+            p[8u + i] = GS[i];
+        }
+    } else {
+        for (i = 0; i < GENERATOR_STATE_LEN; ++i) {
+            p[8u + i] = GENERATOR_STATE[i];
+        }
+        p[18] = METER_ENTRY;
+        p[19] = METER_VARIANT;
+        p[20] = METER_HOLD;
+        p[21] = METER_STATE[6];
     }
 }
 #endif
@@ -928,7 +1086,8 @@ static void handle_request(uint32_t rx_len) {
                 S->ctl_id = (uint8_t)(S->ctl_id >= 127u ? 1u : S->ctl_id + 1u);
                 S->ctl_stage = CTL_POST;
             }
-            control_report(rs + 8);
+            /* the report's page: 1 for op 0 with argument 1, or after an op past the scope's */
+            control_report(rs + 8, (op == 0u ? addr == 1u : op >= CTL_MODE) ? 1u : 0u);
             n = PAYLOAD_MAX;
         }
 #endif

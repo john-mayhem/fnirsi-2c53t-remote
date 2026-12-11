@@ -195,7 +195,7 @@ def main() -> int:
     check("INFO: patch 7, feature bit 3", info[8 + 9] == 7 and info[44] & 0x08, info[:48].hex())
     st = request(e, CMD_CONTROL, 1, 0, 0)
     check("CONTROL 0: report only, idle", st[2] == 0 and st[9] == 0 and st[12] == 2 and st[16:64] == rig.gs(0, 48))
-    rs = request(e, CMD_CONTROL, 2, 16, 0)
+    rs = request(e, CMD_CONTROL, 2, 25, 0)
     check("CONTROL: op past the last refused", rs[2] == 2)
     rs = request(e, CMD_CONTROL, 3, 2, 5)
     check("CONTROL: accepted, id 1, stage POST", rs[2] == 0 and rs[8] == 1 and rs[9] == 1, rs[:16].hex())
@@ -276,6 +276,100 @@ def main() -> int:
         check("%-11s no flash controller or USB write from the key task" % name, all(not r[5] and not r[6] for r in rows))
         check("%-11s screen redraw requested" % name, all(r[8] for r in rows))
     check("key task stack: deepest %d of %d bytes" % (deepest + 8, KEY_STACK_BYTES), deepest + 8 < KEY_STACK_BYTES - 128)
+
+    # ---- modes, multimeter, generator (ops 16..24) ----------------------------------------------
+    MODE = 0x20001060
+
+    def run(op, v):
+        """One command on the current emulated state; returns (error, page-1 report, clean)."""
+        rig.periph.clear()
+        rig.sent.clear()
+        rig.min_sp = KEY_STACK_TOP
+        rs, token, back, st = rig.command(op, v)
+        p1 = request(e, CMD_CONTROL, 0x43, 0, 1)
+        clean = (rs[2] == 0 and token is not None and back[0] == TOKEN_BACK and back[1] == KEY_STACK_TOP - 8
+                 and not [w for w in rig.periph if 0x40022000 <= w[0] < 0x40022400 or 0x40005C00 <= w[0] < 0x40006400])
+        return st[11], p1[16:30], clean, KEY_STACK_TOP - rig.min_sp
+
+    if info[44] & 0x08 and request(e, CMD_CONTROL, 9, 0, 0)[13] >= 24:
+        depth2 = 0
+        # the generator, from the oscilloscope
+        for op, name, values, get in (
+                (20, "GEN_OUTPUT", (0, 1), lambda p: p[0]),
+                (21, "GEN_WAVEFORM", (0, 1, 5, 12, 3), lambda p: p[1]),
+                (22, "GEN_FREQUENCY", (1, 999, 12345, 50000, 1000), lambda p: struct.unpack_from("<I", p, 4)[0]),
+                (23, "GEN_DUTY", (0, 25, 100, 50), lambda p: p[8]),
+                (24, "GEN_AMPLITUDE", (0, 15, 30), lambda p: p[9])):
+            rig.reset()
+            bad = []
+            for v in values:
+                err, p, clean, d = run(op, v)
+                depth2 = max(depth2, d)
+                if err or get(p) != v or not clean:
+                    bad.append((v, err, get(p), clean))
+            check("%-13s set from the scope, read back, nothing in flash/USB" % name, not bad, bad)
+        rig.reset()
+        run(24, 30)
+        hi = max(struct.unpack_from("<100H", bytes(e.mu.mem_read(0x20000F5A, 200))))
+        run(24, 10)
+        lo = max(struct.unpack_from("<100H", bytes(e.mu.mem_read(0x20000F5A, 200))))
+        check("GEN_AMPLITUDE: stock rebuilt the table (peak %d at 3.0 V, %d at 1.0 V)" % (hi, lo), hi > 2 * lo > 0)
+        for op, v in ((22, 0), (22, 50001), (23, 101), (24, 31), (21, 13)):
+            rig.reset()
+            err, *_ = run(op, v)
+            check("generator op %d arg %d refused (BAD_ARG)" % (op, v), err == 1)
+
+        # modes, the way the long-press keys do it
+        rig.reset()
+        steps = []
+        for target in (1, 2, 3, 2, 3, 1, 3, 1, 2):
+            err, p, clean, d = run(16, target)
+            depth2 = max(depth2, d)
+            steps.append((target, err, e.r8(MODE), clean))
+            if target == 1:
+                e.w8(0x20001024, 0)                 # the meter task, ready: stock clears this
+        check("MODE: every switch between meter, scope and generator lands, no flash/USB",
+              all(err == 0 and m == t and c for t, err, m, c in steps), steps)
+        rig.reset()
+        e.w8(MODE, 9)
+        err, *_ = run(16, 2)
+        check("MODE 2 from an open panel (mode 9): back to the scope", err == 0 and e.r8(MODE) == 2)
+
+        # the multimeter
+        rig.reset()
+        run(16, 1)
+        e.w8(0x20001024, 0)
+        bad = []
+        for v in (0, 1, 2, 3, 4, 5, 6, 7, 0, 7, 3):
+            err, p, clean, d = run(17, v)
+            depth2 = max(depth2, d)
+            if err or p[10] != v or not clean:
+                bad.append((v, err, p[10]))
+        check("METER_FUNCTION: every entry reached, both ways round", not bad, bad)
+        bad = []
+        for entry in (1, 2, 6, 7):
+            run(17, entry)
+            for v in (2, 1, 2, 1):
+                err, p, clean, d = run(18, v)
+                if err or p[11] != v or not clean:
+                    bad.append((entry, v, err, p[11]))
+        check("METER_VARIANT: DC/AC and diode/continuity in entries 1, 2, 6, 7", not bad, bad)
+        run(17, 3)
+        err, *_ = run(18, 2)
+        check("METER_VARIANT refused in resistance (no variant)", err == 2)
+        bad = []
+        for v in (1, 1, 0, 1, 0):
+            err, p, clean, d = run(19, v)
+            if err or p[12] != v or not clean:
+                bad.append((v, err, p[12]))
+        check("METER_HOLD on and off", not bad, bad)
+        err, *_ = run(20, 1)
+        check("generator op refused in the multimeter", err == 2)
+        rig.reset()
+        err, *_ = run(17, 3)
+        check("meter op refused in the oscilloscope", err == 2)
+        check("key task stack, ops 16..24: deepest %d of %d bytes" % (depth2 + 8, KEY_STACK_BYTES),
+              depth2 + 8 < KEY_STACK_BYTES - 128)
 
     # ---- refusals ---------------------------------------------------------------------------
     for name, op, v in (("TIMEBASE", 2, 29), ("VDIV1", 3, 10), ("POS1", 5, 101), ("CHANNELS", 11, 0), ("TRIG_MODE", 12, 3)):
